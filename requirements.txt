@@ -1,0 +1,7 @@
+pyadi-iio==0.0.21
+pylibiio<1.0
+numpy
+scipy
+pillow
+matplotlib
+reedsolo

@@ -1,0 +1,13 @@
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+/CD_proj_final.pdf
+
+# Saídas geradas na pasta de execução.
+/sim_results.png
+/sim_*_audio.wav
+/pluto_results.png
+/pluto_*_audio.wav
+/test_pluto_rf_spectrum.png
