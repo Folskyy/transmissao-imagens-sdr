@@ -168,6 +168,7 @@ def receive_trial(args):
         iq = capture_rtl_iq(
             int(args.freq), args.capture_seconds, CHUNK_SIZE,
             device=args.rtl_device, gain_db=args.rx_gain, ppm=args.rtl_ppm,
+            executable=args.rtl_exe,
         )
     else:
         iq = capture_image(connect_pluto(args), args.capture_seconds)
@@ -316,6 +317,7 @@ def main(role=None):
     if role != "tx":
         parser.add_argument("--rtl-device", default="0", help="Índice ou número de série do RTL-SDR")
         parser.add_argument("--rtl-ppm", type=int, default=0, help="Correção do oscilador do RTL-SDR em ppm")
+        parser.add_argument("--rtl-exe", help="Caminho do rtl_sdr.exe no Windows ou do rtl_sdr no Linux")
         parser.add_argument("--rx-gain", type=float, default=30.0,
                             help="Ganho RX solicitado em dB (padrão: 30 dB, 0 = automático no RTL-SDR)")
         parser.add_argument("--capture-seconds", type=float, default=20.0, help="Janela no modo rx (padrão: 20 s)")

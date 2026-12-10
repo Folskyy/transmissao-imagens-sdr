@@ -1,6 +1,7 @@
 """Regressões da captura do RTL-SDR sem depender de um dongle USB."""
 
 import io
+from pathlib import Path
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -44,57 +45,51 @@ class TestRtlCapture(unittest.TestCase):
         self.assertEqual(command[command.index("-n") + 1], str(sample_count + 1))
         self.assertEqual(command[command.index("-p") + 1], "5")
 
-    def test_windows_capture_preserves_phase_and_closes_radio(self):
-        fake_module = MagicMock()
-        radio = fake_module.RtlSdr.return_value
-        size = 131_072
-        n = np.arange(2 * size)
-        carrier = 0.5 * np.exp(2j * np.pi * RTL_LO_OFFSET_HZ * n / FS_RF)
+    def capture_windows(self, raw, block_size, sample_count, exit_code=0):
+        process = MagicMock()
+        process.__enter__.return_value = process
+        process.poll.side_effect = (None, exit_code)
+        process.wait.return_value = exit_code
+
+        def open_capture(command, *, cwd, **kwargs):
+            (Path(cwd) / command[-1]).write_bytes(raw)
+            return process
+
+        with (
+            patch("rtl_capture.sys.platform", "win32"),
+            patch("rtl_capture.shutil.which", return_value="rtl_sdr.exe"),
+            patch("rtl_capture.subprocess.Popen", side_effect=open_capture) as popen,
+        ):
+            iq = capture_rtl_iq(
+                920_000_000, (sample_count - 0.5) / FS_RF, block_size,
+                device="00001", gain_db=15, ppm=19, executable="rtl_sdr.exe",
+            )
+        return iq, popen.call_args.args[0]
+
+    def test_windows_recovers_iq_from_native_process(self):
+        block_size = 17
+        sample_count = 2 * block_size
+        n = np.arange(sample_count + 1)
+        carrier = (28 + 15j) * np.exp(2j * np.pi * RTL_LO_OFFSET_HZ * n / FS_RF)
         raw = np.column_stack((carrier.real, carrier.imag))
-        blocks = np.rint((raw + 1) * 127.5).astype(np.uint8).reshape(2, -1)
+        samples = np.rint(raw + 127.5).astype(np.uint8).tobytes()
 
-        def read(callback, *, num_bytes):
-            self.assertEqual(num_bytes, 2 * size)
-            for block in blocks:
-                callback(block.tobytes(), None)
+        iq, command = self.capture_windows(samples, block_size, sample_count)
 
-        radio.read_bytes_async.side_effect = read
+        np.testing.assert_allclose(iq, 28 + 15j, atol=0.8)
+        self.assertEqual(command[command.index("-d") + 1], "00001")
+        self.assertEqual(command[command.index("-f") + 1], "919900000")
+        self.assertEqual(command[command.index("-p") + 1], "19")
+        self.assertEqual(command[command.index("-n") + 1], str(sample_count + 1))
+        self.assertEqual(command[-1], "capture.iq")
 
-        with patch.dict("sys.modules", {"rtlsdr": fake_module}), patch("rtl_capture.sys.platform", "win32"):
-            result = capture_rtl_iq(920_000_000, (size + 0.5) / FS_RF, 1,
-                                    device="00001", gain_db=30, ppm=2)
-        fake_module.RtlSdr.assert_called_once_with(serial_number="00001")
-        self.assertEqual(radio.center_freq, 919_900_000)
-        self.assertEqual(radio.freq_correction, 2)
-        self.assertEqual(len(result), size + 1)
-        np.testing.assert_allclose(result, 0.5, atol=0.006)
-        radio.cancel_read_async.assert_called_once()
-        radio.close.assert_called_once()
+    def test_windows_rejects_access_violation_in_native_process(self):
+        with self.assertRaisesRegex(RuntimeError, "0xC0000005 e 18/18 bytes"):
+            self.capture_windows(bytes(18), block_size=4, sample_count=8, exit_code=0xC0000005)
 
-    def test_windows_releases_dongle_after_usb_failure(self):
-        fake_module = MagicMock()
-        radio = fake_module.RtlSdr.return_value
-        radio.read_bytes_async.side_effect = OSError("USB")
-        with patch.dict("sys.modules", {"rtlsdr": fake_module}), patch("rtl_capture.sys.platform", "win32"):
-            with self.assertRaises(OSError):
-                capture_rtl_iq(920_000_000, 0.01, 1, device="0", gain_db=0, ppm=0)
-        fake_module.RtlSdr.assert_called_once_with(device_index=0)
-        self.assertEqual(radio.gain, "auto")
-        radio.close.assert_called_once()
-
-    def test_windows_rejects_short_usb_transfer_and_releases_dongle(self):
-        fake_module = MagicMock()
-        radio = fake_module.RtlSdr.return_value
-
-        def read(callback, *, num_bytes):
-            callback(bytes(num_bytes - 512), None)
-
-        radio.read_bytes_async.side_effect = read
-        with patch.dict("sys.modules", {"rtlsdr": fake_module}), patch("rtl_capture.sys.platform", "win32"):
-            with self.assertRaisesRegex(RuntimeError, "Transferência USB parcial"):
-                capture_rtl_iq(920_000_000, 0.01, 1, device="0", gain_db=0, ppm=0)
-        radio.cancel_read_async.assert_called_once()
-        radio.close.assert_called_once()
+    def test_windows_rejects_partial_file_even_if_native_process_exits_successfully(self):
+        with self.assertRaisesRegex(RuntimeError, "0x00000000 e 4/18 bytes"):
+            self.capture_windows(bytes(4), block_size=4, sample_count=8)
 
     def test_incomplete_capture_is_not_reported_as_packet_loss(self):
         with self.assertRaisesRegex(RuntimeError, "Captura RTL-SDR inválida"):

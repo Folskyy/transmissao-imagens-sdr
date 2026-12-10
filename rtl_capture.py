@@ -1,9 +1,12 @@
 """Captura de I/Q do RTL-SDR para o demodulador NBFM do projeto."""
 
 import math
+from pathlib import Path
+import shutil
 import subprocess
 import sys
-from tempfile import TemporaryFile
+import time
+from tempfile import TemporaryDirectory, TemporaryFile
 from threading import Timer
 
 import numpy as np
@@ -26,70 +29,66 @@ def _recenter(block, rotation, start):
     block *= rotation[:len(block)] * np.exp(-2j * np.pi * cycles / FS_RF)
 
 
-def _capture_windows(tuned_hz, sample_count, device, gain_db, ppm):
-    """Lê o dongle via librtlsdr/WinUSB e desloca a portadora para banda base."""
-    try:
-        from rtlsdr import RtlSdr
-    except (ImportError, OSError) as error:
-        raise RuntimeError("Instale requirements-rx-windows.txt com o Python do receptor.") from error
-
-    # O driver mantém várias transferências USB em voo. O callback só copia as amostras.
-    usb_bytes = 262_144
-    iq = np.empty(sample_count, dtype=np.complex64)
-    if device.isdecimal() and str(int(device)) == device:
-        radio = RtlSdr(device_index=int(device))
-    else:
-        radio = RtlSdr(serial_number=device)
-
-    received = 0
-    receive_error = None
-
-    def collect(raw, _context):
-        nonlocal received, receive_error
-        try:
-            if len(raw) != usb_bytes:
-                raise RuntimeError(f"Transferência USB parcial no RTL-SDR ({len(raw)}/{usb_bytes} bytes).")
-            count = min(usb_bytes // 2, sample_count - received)
-            if received == 0:
-                print(f"RX pronto. Envie uma imagem agora. Janela de {sample_count / FS_RF:.1f} s.", flush=True)
-            samples = np.frombuffer(raw, dtype=np.uint8, count=2 * count)
-            block = iq[received : received + count]
-            block.real = samples[0::2]
-            block.imag = samples[1::2]
-            received += count
-        except BaseException as error:
-            # O ctypes não propaga exceções do callback ao chamador da leitura.
-            receive_error = error
-        if receive_error is not None or received == sample_count:
-            radio.cancel_read_async()
-
-    try:
-        radio.sample_rate = FS_RF
-        if ppm:
-            radio.freq_correction = ppm
-        radio.center_freq = tuned_hz
-        radio.gain = "auto" if gain_db == 0 else gain_db
-        print(f"RTL-SDR em {tuned_hz / 1e6:.3f} MHz, taxa {FS_RF} S/s.", flush=True)
-        radio.read_bytes_async(collect, num_bytes=usb_bytes)
-        if receive_error is not None:
-            raise receive_error
-        if received != sample_count:
-            raise RuntimeError(f"Captura USB incompleta ({received}/{sample_count} amostras I/Q).")
-        print(f"Captura concluída. {received} amostras I/Q recebidas. Fechando o RTL-SDR.", flush=True)
-    finally:
-        radio.close()
-
-    block_size = usb_bytes // 2
-    rotation = _channel_rotation(block_size)
-    for start in range(0, sample_count, block_size):
-        block = iq[start : start + block_size]
-        block /= 127.5
-        block -= 1 + 1j
-        _recenter(block, rotation, start)
-    return iq
+def _unpack_iq(raw, block, rotation, start):
+    samples = np.frombuffer(raw, dtype=np.uint8)
+    block.real = samples[0::2]
+    block.imag = samples[1::2]
+    block -= 127.5 + 127.5j
+    _recenter(block, rotation, start)
 
 
-def capture_rtl_iq(frequency_hz, seconds, block_size, *, device, gain_db, ppm):
+def _capture_windows(command, sample_count, block_size):
+    """Captura em arquivo para isolar o processo nativo do demodulador Python."""
+    exe_path = shutil.which(command[0])
+    if exe_path is None:
+        raise RuntimeError("rtl_sdr.exe não encontrado. Informe o caminho completo com --rtl-exe.")
+    command = [str(Path(exe_path).resolve()), *command[1:], "capture.iq"]
+    seconds = sample_count / FS_RF
+    expected_bytes = 2 * (sample_count + 1)
+
+    with TemporaryDirectory() as directory, TemporaryFile() as log:
+        raw_path = Path(directory) / "capture.iq"
+        deadline = time.monotonic() + seconds + 15
+        print(f"Capturando com {command[0]}.", flush=True)
+        with subprocess.Popen(command, cwd=directory, stdout=log, stderr=subprocess.STDOUT) as process:
+            try:
+                while process.poll() is None:
+                    if raw_path.exists() and raw_path.stat().st_size > 0:
+                        print(f"RX pronto. Envie uma imagem agora. Janela de {seconds:.1f} s.", flush=True)
+                        break
+                    if time.monotonic() >= deadline:
+                        raise subprocess.TimeoutExpired(command, seconds + 15)
+                    time.sleep(0.05)
+                exit_code = process.wait(timeout=max(0, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired as error:
+                raise RuntimeError("O rtl_sdr.exe excedeu o tempo de captura.") from error
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait()
+                log.seek(0)
+                diagnostic = log.read().decode(errors="replace").strip()
+                if diagnostic:
+                    print(diagnostic, file=sys.stderr)
+
+        actual_bytes = raw_path.stat().st_size if raw_path.exists() else 0
+        if exit_code != 0 or actual_bytes != expected_bytes or "WARNING: Failed to" in diagnostic:
+            raise RuntimeError(
+                f"Captura USB inválida. rtl_sdr.exe terminou com código 0x{exit_code & 0xffffffff:08X} "
+                f"e {actual_bytes}/{expected_bytes} bytes. Confira o diagnóstico acima."
+            )
+
+        print(f"Captura concluída. {sample_count} amostras I/Q recebidas.", flush=True)
+        iq = np.empty(sample_count, dtype=np.complex64)
+        rotation = _channel_rotation(block_size)
+        with raw_path.open("rb") as raw_file:
+            for start in range(0, sample_count, block_size):
+                block = iq[start : start + block_size]
+                _unpack_iq(raw_file.read(2 * len(block)), block, rotation, start)
+        return iq
+
+
+def capture_rtl_iq(frequency_hz, seconds, block_size, *, device, gain_db, ppm, executable=None):
     """Captura uma janela a 2,4 MSPS e recentraliza digitalmente a portadora."""
     tuned_hz = frequency_hz - RTL_LO_OFFSET_HZ
     if not 0 < tuned_hz <= 2**32 - 1:
@@ -102,15 +101,18 @@ def capture_rtl_iq(frequency_hz, seconds, block_size, *, device, gain_db, ppm):
     if sample_count + 1 > MAX_RTL_SAMPLES:
         raise ValueError("Janela de captura acima do limite do rtl_sdr.")
 
-    if sys.platform == "win32":
-        return _capture_windows(tuned_hz, sample_count, device, gain_db, ppm)
-
     # Pede um par extra para evitar o caso em que uma versão antiga do rtl_sdr
     # zera o contador ao terminar exatamente em um limite de buffer USB.
+    if executable is None:
+        executable = "rtl_sdr.exe" if sys.platform == "win32" else "rtl_sdr"
     command = [
-        "rtl_sdr", "-d", device, "-f", str(tuned_hz), "-s", str(FS_RF),
-        "-g", str(gain_db), "-p", str(ppm), "-n", str(sample_count + 1), "-",
+        executable, "-d", device, "-f", str(tuned_hz), "-s", str(FS_RF),
+        "-g", str(gain_db), "-p", str(ppm), "-n", str(sample_count + 1),
     ]
+    if sys.platform == "win32":
+        return _capture_windows(command, sample_count, block_size)
+
+    command.append("-")
     iq = np.empty(sample_count, dtype=np.complex64)
     rotation = _channel_rotation(block_size)
 
@@ -131,12 +133,8 @@ def capture_rtl_iq(frequency_hz, seconds, block_size, *, device, gain_db, ppm):
                         break
                     if start == 0:
                         print(f"RX pronto. Envie uma imagem agora. Janela de {sample_count / FS_RF:.1f} s.", flush=True)
-                    samples = np.frombuffer(raw, dtype=np.uint8)
                     block = iq[start : start + block_size]
-                    block.real = samples[0::2]
-                    block.imag = samples[1::2]
-                    block -= 127.5 + 127.5j
-                    _recenter(block, rotation, start)
+                    _unpack_iq(raw, block, rotation, start)
                 else:
                     complete = len(capture.stdout.read(2)) == 2
                 returncode = capture.wait()

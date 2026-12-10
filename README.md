@@ -23,15 +23,17 @@ Se a pasta `sdr-alcance` já existe, entre nela, execute `git switch teste/enlac
 ### Preparar o receptor no Windows
 
 1. Conecte o RTL-SDR por USB. No [Zadig](https://zadig.akeo.ie/), abra **Options → List All Devices**, identifique o dongle pelo nome Realtek/RTL2838UHIDIR e pela **Interface 0** (pode aparecer como *Bulk-In, Interface 0*). Confira o dispositivo antes de selecionar **WinUSB** e instalar o driver. Feche o SDR# ou outro programa que esteja usando o dongle.
-2. Com Python 3.12 de 64 bits instalado, execute no PowerShell:
+2. Baixe o `Release.zip` da distribuição oficial do RTL-SDR Blog para Windows. Extraia a pasta `x64` completa e mantenha as DLLs ao lado do `rtl_sdr.exe`. Guarde o caminho do executável em `$rtl`. O exemplo a seguir usa `C:\Tools\rtl-sdr\x64`. [Distribuição oficial do RTL-SDR Blog](https://github.com/rtlsdrblog/rtl-sdr-blog/releases/tag/V1.4.1)
+3. Com Python 3.12 de 64 bits instalado, execute no PowerShell:
 
 ```powershell
 py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements-rx-windows.txt
-.\.venv\Scripts\python.exe -c "from rtlsdr import RtlSdr; print(RtlSdr.get_device_serial_addresses())"
+$rtl = 'C:\Tools\rtl-sdr\x64\rtl_sdr.exe'
+& $rtl -h
 ```
 
-A lista deve conter o número de série do seu dongle. Uma lista vazia indica que você deve revisar a conexão USB e o driver da Interface 0. O extra `pyrtlsdr[lib]` instala o acesso Python à biblioteca nativa. [Instalação do pyrtlsdr](https://pyrtlsdr.readthedocs.io/en/stable/Overview.html)
+O último comando deve mostrar as opções do utilitário. Para conferir se ele consegue abrir o dongle, execute `& (Join-Path (Split-Path $rtl) 'rtl_test.exe') -s 2400000` e encerre com Ctrl+C antes de iniciar a recepção. O receptor usa o utilitário nativo num processo separado e lê um arquivo temporário de amostras I/Q. Uma janela de 30 segundos usa cerca de 144 MB de espaço temporário.
 
 ### Preparar o transmissor no Linux
 
@@ -53,7 +55,7 @@ Use a mesma frequência em hertz e a mesma paridade Reed-Solomon nos dois PCs. O
 **1. No PowerShell do receptor**, substitua 10 pela distância em metros e escolha o nome do PNG para esta tentativa.
 
 ```powershell
-.\.venv\Scripts\python.exe receptor.py --freq 920000000 --rs-nsym 16 --capture-seconds 30 --rx-gain 30 --distance-m 10 --csv alcance.csv --rx-image recebida-10m-01.png
+.\.venv\Scripts\python.exe receptor.py --rtl-exe $rtl --freq 920000000 --rs-nsym 16 --capture-seconds 30 --rx-gain 30 --distance-m 10 --csv alcance.csv --rx-image recebida-10m-01.png
 ```
 
 **2. Quando o Windows mostrar `RX pronto`**, execute no Linux:
@@ -68,7 +70,7 @@ Um resultado `0/32` indica que nenhum pacote válido foi reconstruído. Confira 
 
 Para investigar `0/32`, acrescente `--rx-diagnostics`. O receptor compara a potência em ±70 kHz com o início da captura, informa o instante de maior potência e mostra onde ocorreu o maior aumento espectral. Comece a transmitir após `RX pronto` para que a primeira leitura sirva de referência. Esse aumento isolado também pode vir de outro emissor.
 
-No Windows, a mensagem `Captura concluída` confirma que toda a janela de amostras chegou. Se aparecer `i2c wr failed … reg=06` depois de `Fechando o RTL-SDR`, o erro ocorreu ao fechar o tuner. Se a leitura USB falhar ou a janela ficar incompleta, a execução é interrompida antes de escrever o resultado no CSV.
+No Windows, a mensagem `Captura concluída` confirma que o `rtl_sdr.exe` terminou com sucesso e entregou toda a janela de amostras. Se a leitura USB falhar, o receptor mostra o código de saída do executável e o tamanho da captura antes de encerrar. O código `0xC0000005` indica uma violação de acesso no processo nativo. Em caso de falha, o receptor encerra sem escrever o resultado no CSV.
 
 ## 1. Visão Geral e Arquitetura do Pipeline
 
