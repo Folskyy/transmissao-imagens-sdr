@@ -145,6 +145,40 @@ Comece com uma distância curta e linha de visada, depois aumente a separação 
 
 ---
 
+### 5. Ensaio de alcance com Pluto no TX e RTL-SDR no RX
+
+Conecte o Pluto ao computador transmissor e o RTL-SDR ao computador receptor. Use antenas compatíveis com a frequência do ensaio. O nome USB `RTL2838UHIDIR` identifica a interface do dongle. A faixa de sintonia depende do tuner encontrado pelo driver, que aparece na saída do `rtl_test`. [Driver RTL-SDR da Osmocom](https://github.com/osmocom/rtl-sdr)
+
+No computador receptor com Ubuntu, instale o utilitário `rtl_sdr` e as dependências Python da recepção.
+
+```bash
+sudo apt install rtl-sdr python3-venv
+python3 -m venv .venv
+.venv/bin/pip install numpy scipy pillow reedsolo
+```
+
+Para conferir o tuner e a captura USB, rode `rtl_test -s 2400000`. Encerre com Ctrl+C antes de iniciar o receptor. O PC do RTL-SDR usa o utilitário da Osmocom e independe de libiio. [Opções do rtl_sdr](https://github.com/osmocom/rtl-sdr/blob/master/debian/rtl_sdr.1)
+
+Defina `FREQ_HZ` com a mesma frequência permitida em ambos os computadores. Inicie a captura no PC do RTL-SDR. Neste exemplo, a distância medida é 10 m.
+
+```bash
+.venv/bin/python run_pluto_image.py --mode rx --rx-device rtl-sdr \
+  --freq "${FREQ_HZ:?defina FREQ_HZ}" --capture-seconds 20 --rx-gain 30 \
+  --distance-m 10 --csv alcance-rtl.csv --rx-image alcance-rtl-10m-01.png
+```
+
+Assim que o receptor mostrar **RX pronto**, inicie uma transmissão no PC com o Pluto.
+
+```bash
+.venv/bin/python run_pluto_image.py --mode tx --freq "${FREQ_HZ:?defina FREQ_HZ}"
+```
+
+O RTL-SDR captura amostras de I/Q de 8 bits a 2,4 MSPS. A sintonia física fica 100 kHz abaixo da frequência do enlace para afastar a portadora do pico DC. O receptor faz a translação digital e usa o mesmo demodulador AFSK/NBFM e os mesmos 32 pacotes do ensaio com dois Plutos.
+
+Se houver mais de um dongle, selecione o dispositivo com `--rtl-device`. Se o oscilador tiver erro de frequência conhecido, use `--rtl-ppm` com a correção calibrada. O driver seleciona o ganho manual disponível mais próximo de `--rx-gain`. No RTL-SDR, o valor zero ativa o ganho automático. Use ganho fixo nas comparações de alcance e o mesmo `--rs-nsym` nos dois computadores. [Configuração de ganho e de ppm da Osmocom](https://raw.githubusercontent.com/osmocom/rtl-sdr/master/src/convenience/convenience.c)
+
+---
+
 ## 5. Resultados Validados
 
 - **Teste físico de RF (`test_pluto_rf.py` em `915 MHz`, ganho TX `-20 dB`, RX `30 dB`):**

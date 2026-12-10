@@ -1,4 +1,4 @@
-"""Transmissão e recepção real de imagem via ADALM-PLUTO usando AFSK sobre NBFM."""
+"""Ensaio de transmissão de imagem AFSK/NBFM com Pluto e recepção via Pluto ou RTL-SDR."""
 
 import argparse
 import csv
@@ -7,17 +7,12 @@ import math
 from pathlib import Path
 import threading
 import time
-import numpy as np
-import matplotlib
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
-import adi
-import iio
 
-from image_codec import compute_metrics, decode_image, encode_image
+import numpy as np
 from PIL import Image
 
 from framing import CRC_SIZE, HEADER_SIZE, build_packets, parse_bitstream
+from image_codec import compute_metrics, decode_image, encode_image
 from modem import (
     BAUD_RATE,
     FS_AUDIO,
@@ -28,6 +23,7 @@ from modem import (
     nbfm_modulate,
     save_wav,
 )
+from rtl_capture import capture_rtl_iq
 
 
 WIDTH = 64
@@ -41,6 +37,8 @@ CHUNK_SIZE = 240_000  # 100 ms a 2,4 MSPS
 
 def find_pluto_uri() -> str:
     """Localiza automaticamente a URI do ADALM-PLUTO (IP ou USB)."""
+    import iio
+
     for uri, desc in iio.scan_contexts().items():
         if "PlutoSDR" in desc or "ADALM-PLUTO" in desc:
             return uri
@@ -65,6 +63,8 @@ def prepare_transmission(image_path, rs_nsym):
 
 
 def connect_pluto(args):
+    import adi
+
     uri = find_pluto_uri() if args.uri == "auto" else args.uri
     print(f"Configurando ADALM-PLUTO ({uri}) em {args.freq / 1e6:.3f} MHz, modo {args.mode}.", flush=True)
     sdr = adi.Pluto(uri)
@@ -125,8 +125,14 @@ def recover_image_packets(audio, rs_nsym):
     return packets
 
 
-def receive_trial(sdr, args):
-    iq = capture_image(sdr, args.capture_seconds)
+def receive_trial(args):
+    if args.rx_device == "rtl-sdr":
+        iq = capture_rtl_iq(
+            int(args.freq), args.capture_seconds, CHUNK_SIZE,
+            device=args.rtl_device, gain_db=args.rx_gain, ppm=args.rtl_ppm,
+        )
+    else:
+        iq = capture_image(connect_pluto(args), args.capture_seconds)
     capture_seconds = len(iq) / FS_RF
     audio = nbfm_demodulate(iq)
     del iq
@@ -162,6 +168,11 @@ def receive_trial(sdr, args):
 
 
 def run_loopback(sdr, tx_scaled, tx_audio, ref_img, rs_nsym):
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
     rx_chunks: list[np.ndarray] = []
     rx_errors: list[Exception] = []
     stop_rx = threading.Event()
@@ -246,10 +257,15 @@ def main():
     parser = argparse.ArgumentParser(description="Transmissão de imagem no ADALM-PLUTO (AFSK/NBFM).")
     parser.add_argument("--mode", choices=("loopback", "tx", "rx"), default="loopback",
                         help="Loopback em um Pluto (padrão), somente transmissão ou somente recepção")
+    parser.add_argument("--rx-device", choices=("pluto", "rtl-sdr"), default="pluto",
+                        help="Hardware do receptor no modo rx (padrão: pluto)")
+    parser.add_argument("--rtl-device", default="0", help="Índice ou número de série do RTL-SDR")
+    parser.add_argument("--rtl-ppm", type=int, default=0, help="Correção do oscilador do RTL-SDR em ppm")
     parser.add_argument("--uri", default="auto", help="URI do Pluto ('auto', 'ip:192.168.2.1' ou 'usb:...')")
     parser.add_argument("--freq", type=float, default=915e6, help="Frequência central em Hz (padrão: 915 MHz)")
     parser.add_argument("--tx-gain", type=float, default=-20.0, help="Ganho TX em dB (padrão: -20 dB)")
-    parser.add_argument("--rx-gain", type=float, default=30.0, help="Ganho RX manual em dB (padrão: 30 dB)")
+    parser.add_argument("--rx-gain", type=float, default=30.0,
+                        help="Ganho RX solicitado em dB (padrão: 30 dB, 0 = automático no RTL-SDR)")
     parser.add_argument("--image", help="Imagem de entrada. Gera uma imagem de teste se omitida")
     parser.add_argument("--rs-nsym", type=int, default=16, help="Bytes de paridade Reed-Solomon (0 desativa FEC)")
     parser.add_argument("--capture-seconds", type=float, default=20.0, help="Janela no modo rx (padrão: 20 s)")
@@ -268,6 +284,8 @@ def main():
     max_parity = 255 - HEADER_SIZE - PAYLOAD_SIZE - CRC_SIZE
     if not 0 <= args.rs_nsym <= max_parity:
         parser.error(f"--rs-nsym deve estar entre 0 e {max_parity}.")
+    if args.rx_device == "rtl-sdr" and args.mode != "rx":
+        parser.error("--rx-device rtl-sdr requer --mode rx.")
     if args.mode == "rx":
         if not math.isfinite(args.capture_seconds) or args.capture_seconds <= 0:
             parser.error("--capture-seconds deve ser positivo.")
@@ -275,7 +293,10 @@ def main():
             parser.error("--distance-m deve ser não negativo.")
         if args.csv is not None and args.csv.resolve() == args.rx_image.resolve():
             parser.error("--csv e --rx-image precisam apontar para arquivos diferentes.")
-        receive_trial(connect_pluto(args), args)
+        try:
+            receive_trial(args)
+        except (RuntimeError, ValueError) as error:
+            parser.exit(1, f"Falha no ensaio de recepção: {error}\n")
         return
 
     print("[1/5] Codificando imagem e montando pacotes (CRC-32 + Reed-Solomon)...")
