@@ -1,6 +1,10 @@
 """Transmissão e recepção real de imagem via ADALM-PLUTO usando AFSK sobre NBFM."""
 
 import argparse
+import csv
+from datetime import datetime, timezone
+import math
+from pathlib import Path
 import threading
 import time
 import numpy as np
@@ -11,7 +15,9 @@ import adi
 import iio
 
 from image_codec import compute_metrics, decode_image, encode_image
-from framing import build_packets, parse_bitstream
+from PIL import Image
+
+from framing import CRC_SIZE, HEADER_SIZE, build_packets, parse_bitstream
 from modem import (
     BAUD_RATE,
     FS_AUDIO,
@@ -24,6 +30,15 @@ from modem import (
 )
 
 
+WIDTH = 64
+HEIGHT = 64
+BITS_PER_PIXEL = 4
+ROWS_PER_PACKET = 2
+PAYLOAD_SIZE = WIDTH * BITS_PER_PIXEL // 8 * ROWS_PER_PACKET
+TOTAL_PACKETS = HEIGHT // ROWS_PER_PACKET
+CHUNK_SIZE = 240_000  # 100 ms a 2,4 MSPS
+
+
 def find_pluto_uri() -> str:
     """Localiza automaticamente a URI do ADALM-PLUTO (IP ou USB)."""
     for uri, desc in iio.scan_contexts().items():
@@ -32,103 +47,169 @@ def find_pluto_uri() -> str:
     raise RuntimeError("Nenhum ADALM-PLUTO encontrado via libiio (verifique cabo USB ou iio_info -s).")
 
 
-def main():
-    parser = argparse.ArgumentParser(description="Transmissão/Recepção de imagem no ADALM-PLUTO (AFSK/NBFM).")
-    parser.add_argument("--uri", default="auto", help="URI do ADALM-PLUTO ('auto', 'ip:192.168.2.1' ou 'usb:...')")
-    parser.add_argument("--freq", type=float, default=915e6, help="Frequência central RF em Hz (padrão: 915 MHz)")
-    parser.add_argument("--tx-gain", type=float, default=-20.0, help="Ganho TX em dB (padrão: -20 dB)")
-    parser.add_argument("--rx-gain", type=float, default=30.0, help="Ganho RX manual em dB (padrão: 30 dB)")
-    parser.add_argument("--image", default=None, help="Caminho da imagem (opcional; gera imagem teste se omitido)")
-    parser.add_argument("--rs-nsym", type=int, default=16, help="Bytes de paridade Reed-Solomon (0 desativa FEC)")
-    args = parser.parse_args()
+def prepare_transmission(image_path, rs_nsym):
+    packed, reference = encode_image(image_path, WIDTH, HEIGHT, BITS_PER_PIXEL)
+    bits, _, _ = build_packets(packed, payload_size=PAYLOAD_SIZE, rs_nsym=rs_nsym)
+    audio = afsk_modulate(bits)
+    iq = nbfm_modulate(audio)
 
-    if not (-89.75 <= args.tx_gain <= 0.0):
-        parser.error("--tx-gain deve estar entre -89.75 e 0.0 dB (no ADALM-PLUTO o ganho TX é atenuação).")
+    # Inclui 0,3 s de portadora antes e depois da imagem e alinha aos buffers do Pluto.
+    pad_samples = int(0.3 * FS_RF)
+    burst_size = len(iq) + 2 * pad_samples
+    buffer_count = (burst_size + CHUNK_SIZE - 1) // CHUNK_SIZE
+    scaled = np.zeros(buffer_count * CHUNK_SIZE, dtype=np.complex64)
+    amplitude = 0.5 * (2**14)
+    scaled[:burst_size] = amplitude
+    np.multiply(iq, amplitude, out=scaled[pad_samples : pad_samples + len(iq)])
+    return scaled, audio, reference
 
-    width, height, bpp, rows_per_pkt = 64, 64, 4, 2
-    payload_size = (width // 2) * rows_per_pkt
 
-    print("[1/5] Codificando imagem e montando pacotes (CRC-32 + Reed-Solomon)...")
-    packed_bytes, ref_img = encode_image(args.image, width=width, height=height, bits_per_pixel=bpp)
-    tx_bits, total_pkts, _ = build_packets(packed_bytes, payload_size=payload_size, rs_nsym=args.rs_nsym)
-
-    tx_audio = afsk_modulate(tx_bits)
-    tx_iq_core = nbfm_modulate(tx_audio)
-
-    # Preenche 0.3s de portadora antes e depois para estabilização dos buffers
-    pad = np.ones(int(0.3 * FS_RF), dtype=np.complex64)
-    tx_iq = np.concatenate([pad, tx_iq_core, pad])
-    tx_scaled = (0.5 * (2**14) * tx_iq).astype(np.complex64)
-
-    chunk_size = 240_000  # 100 ms por buffer a 2.4 MSPS
-    # Alinha tamanho total ao múltiplo de chunk_size
-    rem = len(tx_scaled) % chunk_size
-    if rem:
-        tx_scaled = np.concatenate([tx_scaled, np.zeros(chunk_size - rem, dtype=np.complex64)])
-
-    tx_duration_s = len(tx_scaled) / FS_RF
-    print(f"      Pacotes: {total_pkts} | Duração estimada no ar: {tx_duration_s:.2f} s")
-
+def connect_pluto(args):
     uri = find_pluto_uri() if args.uri == "auto" else args.uri
-    print(f"[2/5] Configurando ADALM-PLUTO ({uri}) em {args.freq/1e6:.1f} MHz...")
+    print(f"Configurando ADALM-PLUTO ({uri}) em {args.freq / 1e6:.3f} MHz, modo {args.mode}.", flush=True)
     sdr = adi.Pluto(uri)
     sdr.sample_rate = FS_RF
-    sdr.tx_lo = int(args.freq)
-    sdr.tx_rf_bandwidth = 1_000_000
-    sdr.tx_hardwaregain_chan0 = args.tx_gain
-    sdr.tx_cyclic_buffer = False
 
-    sdr.rx_lo = int(args.freq)
-    sdr.rx_rf_bandwidth = 1_000_000
-    sdr.rx_gain_control_mode_chan0 = "manual"
-    sdr.rx_hardwaregain_chan0 = args.rx_gain
-    sdr.rx_buffer_size = chunk_size
+    if args.mode in ("loopback", "tx"):
+        sdr.tx_lo = int(args.freq)
+        sdr.tx_rf_bandwidth = 1_000_000
+        sdr.tx_hardwaregain_chan0 = args.tx_gain
+        sdr.tx_cyclic_buffer = False
 
+    if args.mode in ("loopback", "rx"):
+        sdr.rx_lo = int(args.freq)
+        sdr.rx_rf_bandwidth = 1_000_000
+        sdr.rx_gain_control_mode_chan0 = "manual"
+        sdr.rx_hardwaregain_chan0 = args.rx_gain
+        sdr.rx_buffer_size = CHUNK_SIZE
+
+    return sdr
+
+
+def transmit(sdr, iq):
+    for start in range(0, len(iq), CHUNK_SIZE):
+        sdr.tx(iq[start : start + CHUNK_SIZE])
+    time.sleep(0.4)  # Mantém o buffer aberto enquanto o Pluto emite os últimos blocos.
+
+
+def capture_image(sdr, seconds):
+    block_count = math.ceil(seconds * FS_RF / CHUNK_SIZE)
+    iq = np.empty(block_count * CHUNK_SIZE, dtype=np.complex64)
+    try:
+        sdr.rx()
+        sdr.rx()
+        print(f"RX pronto. Envie uma imagem agora. Janela de {len(iq) / FS_RF:.1f} s.", flush=True)
+        for start in range(0, len(iq), CHUNK_SIZE):
+            iq[start : start + CHUNK_SIZE] = sdr.rx()
+    finally:
+        sdr.rx_destroy_buffer()
+    return iq
+
+
+def recover_image_packets(audio, rs_nsym):
+    bits, metric, best_offset = afsk_demodulate(audio)
+    options = {"payload_size": PAYLOAD_SIZE, "rs_nsym": rs_nsym, "expected_total": TOTAL_PACKETS}
+    packets, _ = parse_bitstream(bits, **options)
+
+    # Cada quadro pode estar melhor alinhado em uma fase diferente com relógios independentes.
+    samples_per_bit = FS_AUDIO // BAUD_RATE
+    for offset in range(samples_per_bit):
+        if len(packets) == TOTAL_PACKETS:
+            break
+        if offset == best_offset:
+            continue
+        candidate_bits = (metric[offset::samples_per_bit] > 0).astype(np.uint8)
+        recovered, _ = parse_bitstream(candidate_bits, **options)
+        for sequence, payload in recovered.items():
+            packets.setdefault(sequence, payload)
+    return packets
+
+
+def receive_trial(sdr, args):
+    iq = capture_image(sdr, args.capture_seconds)
+    capture_seconds = len(iq) / FS_RF
+    audio = nbfm_demodulate(iq)
+    del iq
+    packets = recover_image_packets(audio, args.rs_nsym)
+    image, missing = decode_image(packets, TOTAL_PACKETS, WIDTH, HEIGHT, BITS_PER_PIXEL, ROWS_PER_PACKET)
+    received = TOTAL_PACKETS - missing
+    loss_pct = 100 * missing / TOTAL_PACKETS
+    if args.distance_m is not None:
+        print(f"Distância informada: {args.distance_m:g} m")
+    print(f"Pacotes válidos únicos: {received}/{TOTAL_PACKETS} | Perdidos: {missing} ({loss_pct:.2f}%)")
+
+    Image.fromarray(image).save(args.rx_image)
+    print(f"Imagem reconstruída: {args.rx_image}")
+    if args.csv is not None:
+        result = {
+            "timestamp_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "distance_m": args.distance_m,
+            "frequency_hz": int(args.freq),
+            "rx_gain_db": args.rx_gain,
+            "rs_nsym": args.rs_nsym,
+            "capture_seconds": round(capture_seconds, 3),
+            "expected_packets": TOTAL_PACKETS,
+            "received_packets": received,
+            "lost_packets": missing,
+            "packet_loss_pct": round(loss_pct, 3),
+        }
+        with args.csv.open("a", newline="", encoding="utf-8") as csv_file:
+            writer = csv.DictWriter(csv_file, fieldnames=list(result))
+            if csv_file.tell() == 0:
+                writer.writeheader()
+            writer.writerow(result)
+        print(f"Resultado registrado em {args.csv}")
+
+
+def run_loopback(sdr, tx_scaled, tx_audio, ref_img, rs_nsym):
     rx_chunks: list[np.ndarray] = []
+    rx_errors: list[Exception] = []
     stop_rx = threading.Event()
-    tx_done = threading.Event()
 
     def rx_worker():
-        # Descarta 2 buffers iniciais antigos
-        for _ in range(2):
+        try:
+            # Descarta os dois primeiros buffers antes da captura.
             sdr.rx()
-        while not stop_rx.is_set():
-            rx_chunks.append(sdr.rx())
-
-    def tx_worker():
-        time.sleep(0.25)  # Garante RX já capturando antes de começar TX
-        for i in range(0, len(tx_scaled), chunk_size):
-            sdr.tx(tx_scaled[i : i + chunk_size])
-        tx_done.set()
+            sdr.rx()
+            while not stop_rx.is_set():
+                rx_chunks.append(sdr.rx())
+        except Exception as error:
+            rx_errors.append(error)
 
     print("[3/5] Transmitindo e recebendo ao vivo pelo ar...")
     t_rx = threading.Thread(target=rx_worker, daemon=True)
-    t_tx = threading.Thread(target=tx_worker, daemon=True)
     t_rx.start()
-    t_tx.start()
+    try:
+        time.sleep(0.25)  # Dá tempo para o RX começar antes do TX.
+        transmit(sdr, tx_scaled)
+    finally:
+        stop_rx.set()
+        t_rx.join(timeout=2.0)
+        sdr.tx_destroy_buffer()
+    if t_rx.is_alive():
+        raise RuntimeError("O rádio não concluiu a leitura do último buffer RX.")
+    sdr.rx_destroy_buffer()
+    if rx_errors:
+        raise RuntimeError("Falha na captura de loopback.") from rx_errors[0]
+    if not rx_chunks:
+        raise RuntimeError("A captura de loopback não retornou amostras.")
 
-    tx_done.wait()
-    time.sleep(0.4)  # Margem final para capturar últimos pacotes
-    stop_rx.set()
-    t_rx.join(timeout=2.0)
-
-    sdr.tx_destroy_buffer()
     rx_iq = np.concatenate(rx_chunks)
     max_adc = float(np.max(np.abs(np.real(rx_iq))))
     print(f"      Amostras capturadas: {len(rx_iq)} | Pico bruto ADC: {max_adc:.0f} / 2048")
 
     print("[4/5] Demodulando NBFM -> Áudio -> AFSK -> Pacotes...")
     rx_audio = nbfm_demodulate(rx_iq)
-    rx_bits, metric, offset = afsk_demodulate(rx_audio)
+    rx_bits, metric, _ = afsk_demodulate(rx_audio)
 
-    packets, stats = parse_bitstream(rx_bits, payload_size=payload_size, rs_nsym=args.rs_nsym)
-    rec_img, missing = decode_image(
-        packets, total_packets=total_pkts, width=width, height=height, bits_per_pixel=bpp, rows_per_packet=rows_per_pkt
+    packets, stats = parse_bitstream(
+        rx_bits, payload_size=PAYLOAD_SIZE, rs_nsym=rs_nsym, expected_total=TOTAL_PACKETS
     )
+    rec_img, missing = decode_image(packets, TOTAL_PACKETS, WIDTH, HEIGHT, BITS_PER_PIXEL, ROWS_PER_PACKET)
     metrics = compute_metrics(ref_img, rec_img)
 
     print("[5/5] Resultados da transmissão RF real:")
-    print(f"      Pacotes válidos (CRC OK): {stats['crc_ok']} / {total_pkts} (perdidos: {missing})")
+    print(f"      Pacotes válidos (CRC OK): {TOTAL_PACKETS - missing} / {TOTAL_PACKETS} (perdidos: {missing})")
     print(f"      Bytes corrigidos por RS:  {stats['rs_corrected_bytes']}")
     print(f"      Falhas RS / CRC:          {stats['rs_fail']} / {stats['crc_fail']}")
     print(f"      PSNR da imagem:           {metrics['psnr_db']:.2f} dB (MSE={metrics['mse']:.2f})")
@@ -142,7 +223,7 @@ def main():
     axes[0].axis("off")
 
     axes[1].imshow(rec_img, cmap="gray", vmin=0, vmax=255)
-    axes[1].set_title(f"Recebida via Pluto ({stats['crc_ok']}/{total_pkts} pkts)")
+    axes[1].set_title(f"Recebida via Pluto ({TOTAL_PACKETS - missing}/{TOTAL_PACKETS} pkts)")
     axes[1].axis("off")
 
     sps = FS_AUDIO // BAUD_RATE
@@ -159,6 +240,58 @@ def main():
     plt.tight_layout()
     plt.savefig("pluto_results.png", dpi=150)
     print("      Artefatos salvos: pluto_tx_audio.wav, pluto_rx_audio.wav, pluto_results.png")
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Transmissão de imagem no ADALM-PLUTO (AFSK/NBFM).")
+    parser.add_argument("--mode", choices=("loopback", "tx", "rx"), default="loopback",
+                        help="Loopback em um Pluto (padrão), somente transmissão ou somente recepção")
+    parser.add_argument("--uri", default="auto", help="URI do Pluto ('auto', 'ip:192.168.2.1' ou 'usb:...')")
+    parser.add_argument("--freq", type=float, default=915e6, help="Frequência central em Hz (padrão: 915 MHz)")
+    parser.add_argument("--tx-gain", type=float, default=-20.0, help="Ganho TX em dB (padrão: -20 dB)")
+    parser.add_argument("--rx-gain", type=float, default=30.0, help="Ganho RX manual em dB (padrão: 30 dB)")
+    parser.add_argument("--image", help="Imagem de entrada. Gera uma imagem de teste se omitida")
+    parser.add_argument("--rs-nsym", type=int, default=16, help="Bytes de paridade Reed-Solomon (0 desativa FEC)")
+    parser.add_argument("--capture-seconds", type=float, default=20.0, help="Janela no modo rx (padrão: 20 s)")
+    parser.add_argument("--distance-m", type=float, help="Distância medida entre as antenas, em metros (modo rx)")
+    parser.add_argument("--rx-image", type=Path, default=Path("pluto_rx_image.png"),
+                        help="Caminho da imagem reconstruída no modo rx")
+    parser.add_argument("--csv", type=Path, help="CSV ao qual será acrescentado o resultado (modo rx)")
+    args = parser.parse_args()
+
+    if not math.isfinite(args.freq) or args.freq <= 0:
+        parser.error("--freq deve ser uma frequência positiva em Hz.")
+    if args.mode != "rx" and not -89.75 <= args.tx_gain <= 0.0:
+        parser.error("--tx-gain deve estar entre -89.75 e 0.0 dB.")
+    if args.mode != "tx" and not math.isfinite(args.rx_gain):
+        parser.error("--rx-gain deve ser um número finito.")
+    max_parity = 255 - HEADER_SIZE - PAYLOAD_SIZE - CRC_SIZE
+    if not 0 <= args.rs_nsym <= max_parity:
+        parser.error(f"--rs-nsym deve estar entre 0 e {max_parity}.")
+    if args.mode == "rx":
+        if not math.isfinite(args.capture_seconds) or args.capture_seconds <= 0:
+            parser.error("--capture-seconds deve ser positivo.")
+        if args.distance_m is not None and (not math.isfinite(args.distance_m) or args.distance_m < 0):
+            parser.error("--distance-m deve ser não negativo.")
+        if args.csv is not None and args.csv.resolve() == args.rx_image.resolve():
+            parser.error("--csv e --rx-image precisam apontar para arquivos diferentes.")
+        receive_trial(connect_pluto(args), args)
+        return
+
+    print("[1/5] Codificando imagem e montando pacotes (CRC-32 + Reed-Solomon)...")
+    tx_scaled, tx_audio, ref_img = prepare_transmission(args.image, args.rs_nsym)
+    print(f"      Pacotes: {TOTAL_PACKETS} | Duração estimada no ar: {len(tx_scaled) / FS_RF:.2f} s")
+    sdr = connect_pluto(args)
+
+    if args.mode == "tx":
+        try:
+            print("Transmitindo uma imagem...", flush=True)
+            transmit(sdr, tx_scaled)
+        finally:
+            sdr.tx_destroy_buffer()
+        print(f"Transmissão concluída. Quadros enviados: {TOTAL_PACKETS}.")
+    else:
+        run_loopback(sdr, tx_scaled, tx_audio, ref_img, args.rs_nsym)
 
 
 if __name__ == "__main__":

@@ -74,7 +74,7 @@ Em vez de modular bits diretamente na fase da portadora de RF (como BPSK/QPSK, q
 ### 2.5 Interface com Hardware SDR (`run_pluto_image.py`, `test_pluto_rf.py`)
 - **Dispositivo:** Analog Devices **ADALM-PLUTO Rev.C** (`Z7010-AD9364`), conectado via USB/RNDIS (`ip:192.168.2.1`).
 - **Frequência central padrão:** `915 MHz` (banda ISM).
-- **Operação *full-duplex*:** threads concorrentes (`tx_worker` e `rx_worker`) utilizando blocos de `240.000` amostras (`100 ms` por buffer). O transmissor envia `0,3 s` de portadora pura antes e depois dos quadros para estabilização dos buffers e PLL.
+- **Operação *full-duplex*:** transmissão e captura concorrentes em um único Pluto no modo `loopback` utilizando blocos de `240.000` amostras (`100 ms` por buffer). O transmissor envia `0,3 s` de portadora pura antes e depois dos quadros para estabilização dos buffers e PLL.
 
 ---
 
@@ -117,6 +117,31 @@ python3 -m venv .venv
 # Usando uma imagem própria e ajustando ganhos:
 .venv/bin/python run_pluto_image.py --image caminho/para/imagem.png --freq 915e6 --tx-gain -30 --rx-gain 15
 ```
+
+---
+
+### 4. Ensaio de alcance com dois ADALM-PLUTO
+
+Conecte um Pluto a cada computador, com uma antena compatível com a frequência do ensaio na porta **TX** de um rádio e outra na porta **RX** do segundo. Mantenha as antenas na mesma polarização. Escolha a frequência e as condições de emissão permitidas para o local de teste. Para ensaios no Brasil, consulte os [requisitos da Anatel](https://informacoes.anatel.gov.br/legislacao/resolucoes/2017/936-resolucao-680).
+
+Configure `FREQ_HZ` com o mesmo valor em hertz nos dois terminais. Se houver mais de um Pluto acessível no mesmo computador, selecione explicitamente cada aparelho com `--uri` e a URI correspondente, obtida com `iio_info -s`.
+
+No receptor, substitua `--distance-m` pela distância medida para a tentativa e use um nome de PNG diferente para guardar cada reconstrução.
+
+```bash
+.venv/bin/python run_pluto_image.py --mode rx --freq "${FREQ_HZ:?defina FREQ_HZ}" \
+  --capture-seconds 20 --distance-m 10 --csv alcance.csv --rx-image alcance-10m-01.png
+```
+
+Após aparecer **RX pronto**, rode o seguinte comando no transmissor. Envie uma imagem por janela e mantenha o mesmo valor de `--rs-nsym` nos dois rádios (16 por padrão). A transmissão padrão dura cerca de 11 s. Dê margem para o início do TX ao escolher a janela.
+
+```bash
+.venv/bin/python run_pluto_image.py --mode tx --freq "${FREQ_HZ:?defina FREQ_HZ}"
+```
+
+O RX conta sequências únicas recebidas com CRC válido e calcula a perda como `100 × (32 − recebidos) / 32`. O CSV recebe uma linha por tentativa. Se a janela não contiver a transmissão inteira, repita a medição.
+
+Comece com uma distância curta e linha de visada, depois aumente a separação por etapas. Faça várias tentativas por ponto e mantenha frequência, ganhos, antenas, alturas e polarização constantes para comparar a perda de pacotes pós-correção. Anote o ganho TX e as condições do trajeto junto aos resultados. Para medir a atenuação em dB, é necessária uma medição de potência calibrada.
 
 ---
 

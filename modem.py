@@ -83,7 +83,8 @@ def nbfm_demodulate(
     # Estágio 1: 2.4 MHz -> 240 kHz
     fs_if = 240_000
     decim1 = fs_rf // fs_if
-    iq_if = resample_poly(iq.astype(np.complex128), 1, decim1)
+    # Mantém capturas longas em complex64 até a decimação, quando já ocupam 10× menos memória.
+    iq_if = resample_poly(iq.astype(np.result_type(iq.dtype, np.complex64), copy=False), 1, decim1)
 
     # Filtro de canal em FI (±25 kHz) para rejeitar ruído fora da banda NBFM
     sos_if = butter(4, 25_000.0, btype="lowpass", fs=fs_if, output="sos")

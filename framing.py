@@ -64,6 +64,8 @@ def parse_bitstream(
     payload_size: int = 64,
     rs_nsym: int = 16,
     max_sync_bit_errors: int = 1,
+    *,
+    expected_total: int | None = None,
 ) -> tuple[dict[int, bytes], dict[str, int]]:
     """Localiza SYNC_WORD no fluxo de bits, decodifica Reed-Solomon e valida CRC-32."""
     sync_bits = _bytes_to_bits(SYNC_WORD_BYTES)
@@ -118,7 +120,10 @@ def parse_bitstream(
             crc_calc = zlib.crc32(body) & 0xFFFFFFFF
 
             if crc_rx == crc_calc:
-                seq_id, _ = struct.unpack(HEADER_FMT, body[:HEADER_SIZE])
+                seq_id, total = struct.unpack(HEADER_FMT, body[:HEADER_SIZE])
+                if expected_total is not None and (total != expected_total or seq_id >= total):
+                    idx += 1
+                    continue
                 recovered[seq_id] = body[HEADER_SIZE:]
                 stats["crc_ok"] += 1
                 idx += sync_len + frame_bits_len  # Avança após o pacote válido

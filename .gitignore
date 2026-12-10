@@ -9,5 +9,6 @@ __pycache__/
 /sim_results.png
 /sim_*_audio.wav
 /pluto_results.png
+/pluto_rx_image.png
 /pluto_*_audio.wav
 /test_pluto_rf_spectrum.png
