@@ -125,6 +125,44 @@ def recover_image_packets(audio, rs_nsym):
     return packets
 
 
+def describe_rx_spectrum(iq, frequency_hz):
+    """Compara trechos do espectro da captura com o primeiro bloco, anterior ao envio."""
+    fft_size = 16_384
+    averages = 4
+    span_hz = 70_000
+    offsets = np.fft.fftfreq(fft_size, d=1 / FS_RF)
+    search_band = np.abs(offsets) <= span_hz
+    window = np.hanning(fft_size)
+    samples_needed = averages * fft_size
+    if len(iq) < samples_needed + CHUNK_SIZE:
+        print("Janela curta demais para comparar a potência de RF ao longo do tempo.")
+        return
+
+    def spectrum(start):
+        windows = iq[start : start + samples_needed].reshape(averages, fft_size)
+        return np.mean(np.abs(np.fft.fft(windows * window, axis=1)) ** 2, axis=0)[search_band]
+
+    initial = spectrum(0)
+    strongest = initial
+    strongest_start = 0
+    initial_power = initial.sum()
+    strongest_power = initial_power
+    for start in range(CHUNK_SIZE, len(iq) - samples_needed + 1, CHUNK_SIZE):
+        current = spectrum(start)
+        power = current.sum()
+        if power > strongest_power:
+            strongest, strongest_start, strongest_power = current, start, power
+
+    floor = np.finfo(float).tiny
+    rise_db = 10 * (np.log10(max(strongest_power, floor)) - np.log10(max(initial_power, floor)))
+    peak_offset = offsets[search_band][np.argmax(strongest - initial)]
+    print(f"RF em ±{span_hz / 1000:g} kHz: potência máxima {rise_db:+.1f} dB em relação ao início "
+          f"(t = {strongest_start / FS_RF:.1f} s).")
+    if strongest_power > initial_power:
+        print(f"Maior aumento espectral nessa janela: {(frequency_hz + peak_offset) / 1e6:.6f} MHz "
+              f"({peak_offset / 1000:+.1f} kHz do centro).")
+
+
 def receive_trial(args):
     if args.rx_device == "rtl-sdr":
         iq = capture_rtl_iq(
@@ -134,6 +172,8 @@ def receive_trial(args):
     else:
         iq = capture_image(connect_pluto(args), args.capture_seconds)
     capture_seconds = len(iq) / FS_RF
+    if args.rx_diagnostics:
+        describe_rx_spectrum(iq, args.freq)
     audio = nbfm_demodulate(iq)
     del iq
     packets = recover_image_packets(audio, args.rs_nsym)
@@ -283,6 +323,7 @@ def main(role=None):
         parser.add_argument("--rx-image", type=Path, default=Path("pluto_rx_image.png"),
                             help="Caminho da imagem reconstruída no modo rx")
         parser.add_argument("--csv", type=Path, help="CSV ao qual será acrescentado o resultado (modo rx)")
+        parser.add_argument("--rx-diagnostics", action="store_true", help="Mostra a variação de potência perto da frequência do enlace")
     args = parser.parse_args()
 
     if not math.isfinite(args.freq) or args.freq <= 0:

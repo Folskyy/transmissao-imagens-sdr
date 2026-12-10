@@ -66,6 +66,10 @@ Para usar a imagem de teste gerada pelo projeto, omita `--image`. O envio padrã
 
 Um resultado `0/32` indica que nenhum pacote válido foi reconstruído. Confira o horário do TX dentro da janela e a frequência impressa nos dois PCs. Para um enlace em 920 MHz, o RTL-SDR sintoniza fisicamente 919,900 MHz e o software compensa os 100 kHz. Para ajustar uma correção de frequência medida, use `--rtl-ppm` no receptor. As opções de cada script estão em `--help`.
 
+Para investigar `0/32`, acrescente `--rx-diagnostics`. O receptor compara a potência em ±70 kHz com o início da captura, informa o instante de maior potência e mostra onde ocorreu o maior aumento espectral. Comece a transmitir após `RX pronto` para que a primeira leitura sirva de referência. Esse aumento isolado também pode vir de outro emissor.
+
+No Windows, a mensagem `Captura concluída` confirma que toda a janela de amostras chegou. Se aparecer `i2c wr failed … reg=06` depois de `Fechando o RTL-SDR`, o erro ocorreu ao fechar o tuner. Se a leitura USB falhar ou a janela ficar incompleta, a execução é interrompida antes de escrever o resultado no CSV.
+
 ## 1. Visão Geral e Arquitetura do Pipeline
 
 Em vez de modular bits diretamente na fase da portadora de RF (como BPSK/QPSK, que exigem *Costas Loop* e são sensíveis a desvios de frequência entre osciladores), o sistema adota uma arquitetura em dois estágios na camada física: **AFSK (Audio Frequency-Shift Keying) sobre NBFM (Narrowband FM)**.

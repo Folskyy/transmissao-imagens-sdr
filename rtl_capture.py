@@ -33,14 +33,36 @@ def _capture_windows(tuned_hz, sample_count, device, gain_db, ppm):
     except (ImportError, OSError) as error:
         raise RuntimeError("Instale requirements-rx-windows.txt com o Python do receptor.") from error
 
-    # Transferências USB síncronas precisam de um número inteiro de pacotes de 512 bytes.
-    usb_samples = 131_072
-    rotation = _channel_rotation(usb_samples)
+    # O driver mantém várias transferências USB em voo. O callback só copia as amostras.
+    usb_bytes = 262_144
     iq = np.empty(sample_count, dtype=np.complex64)
     if device.isdecimal() and str(int(device)) == device:
         radio = RtlSdr(device_index=int(device))
     else:
         radio = RtlSdr(serial_number=device)
+
+    received = 0
+    receive_error = None
+
+    def collect(raw, _context):
+        nonlocal received, receive_error
+        try:
+            if len(raw) != usb_bytes:
+                raise RuntimeError(f"Transferência USB parcial no RTL-SDR ({len(raw)}/{usb_bytes} bytes).")
+            count = min(usb_bytes // 2, sample_count - received)
+            if received == 0:
+                print(f"RX pronto. Envie uma imagem agora. Janela de {sample_count / FS_RF:.1f} s.", flush=True)
+            samples = np.frombuffer(raw, dtype=np.uint8, count=2 * count)
+            block = iq[received : received + count]
+            block.real = samples[0::2]
+            block.imag = samples[1::2]
+            received += count
+        except BaseException as error:
+            # O ctypes não propaga exceções do callback ao chamador da leitura.
+            receive_error = error
+        if receive_error is not None or received == sample_count:
+            radio.cancel_read_async()
+
     try:
         radio.sample_rate = FS_RF
         if ppm:
@@ -48,17 +70,22 @@ def _capture_windows(tuned_hz, sample_count, device, gain_db, ppm):
         radio.center_freq = tuned_hz
         radio.gain = "auto" if gain_db == 0 else gain_db
         print(f"RTL-SDR em {tuned_hz / 1e6:.3f} MHz, taxa {FS_RF} S/s.", flush=True)
-        for start in range(0, sample_count, usb_samples):
-            samples = radio.read_samples(usb_samples)
-            if len(samples) != usb_samples:
-                raise RuntimeError("Leitura USB incompleta no RTL-SDR.")
-            if start == 0:
-                print(f"RX pronto. Envie uma imagem agora. Janela de {sample_count / FS_RF:.1f} s.", flush=True)
-            block = iq[start : start + usb_samples]
-            block[:] = samples[:len(block)]
-            _recenter(block, rotation, start)
+        radio.read_bytes_async(collect, num_bytes=usb_bytes)
+        if receive_error is not None:
+            raise receive_error
+        if received != sample_count:
+            raise RuntimeError(f"Captura USB incompleta ({received}/{sample_count} amostras I/Q).")
+        print(f"Captura concluída. {received} amostras I/Q recebidas. Fechando o RTL-SDR.", flush=True)
     finally:
         radio.close()
+
+    block_size = usb_bytes // 2
+    rotation = _channel_rotation(block_size)
+    for start in range(0, sample_count, block_size):
+        block = iq[start : start + block_size]
+        block /= 127.5
+        block -= 1 + 1j
+        _recenter(block, rotation, start)
     return iq
 
 
