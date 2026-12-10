@@ -1,0 +1,5 @@
+numpy
+scipy
+pillow
+reedsolo
+pyrtlsdr[lib]

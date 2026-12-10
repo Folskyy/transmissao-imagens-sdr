@@ -253,26 +253,36 @@ def run_loopback(sdr, tx_scaled, tx_audio, ref_img, rs_nsym):
     print("      Artefatos salvos: pluto_tx_audio.wav, pluto_rx_audio.wav, pluto_results.png")
 
 
-def main():
-    parser = argparse.ArgumentParser(description="Transmissão de imagem no ADALM-PLUTO (AFSK/NBFM).")
-    parser.add_argument("--mode", choices=("loopback", "tx", "rx"), default="loopback",
-                        help="Loopback em um Pluto (padrão), somente transmissão ou somente recepção")
-    parser.add_argument("--rx-device", choices=("pluto", "rtl-sdr"), default="pluto",
-                        help="Hardware do receptor no modo rx (padrão: pluto)")
-    parser.add_argument("--rtl-device", default="0", help="Índice ou número de série do RTL-SDR")
-    parser.add_argument("--rtl-ppm", type=int, default=0, help="Correção do oscilador do RTL-SDR em ppm")
-    parser.add_argument("--uri", default="auto", help="URI do Pluto ('auto', 'ip:192.168.2.1' ou 'usb:...')")
+def main(role=None):
+    descriptions = {
+        None: "Transmissão e recepção de imagem AFSK/NBFM.",
+        "tx": "Envie uma imagem pelo transmissor ADALM-PLUTO.",
+        "rx": "Capture e reconstrua uma imagem com o receptor RTL-SDR.",
+    }
+    parser = argparse.ArgumentParser(description=descriptions[role])
+    if role is None:
+        parser.add_argument("--mode", choices=("loopback", "tx", "rx"), default="loopback",
+                            help="Loopback em um Pluto (padrão), somente transmissão ou somente recepção")
+        parser.add_argument("--rx-device", choices=("pluto", "rtl-sdr"), default="pluto",
+                            help="Hardware do receptor no modo rx (padrão: pluto)")
+    else:
+        parser.set_defaults(mode=role, rx_device="rtl-sdr" if role == "rx" else "pluto")
     parser.add_argument("--freq", type=float, default=915e6, help="Frequência central em Hz (padrão: 915 MHz)")
-    parser.add_argument("--tx-gain", type=float, default=-20.0, help="Ganho TX em dB (padrão: -20 dB)")
-    parser.add_argument("--rx-gain", type=float, default=30.0,
-                        help="Ganho RX solicitado em dB (padrão: 30 dB, 0 = automático no RTL-SDR)")
-    parser.add_argument("--image", help="Imagem de entrada. Gera uma imagem de teste se omitida")
     parser.add_argument("--rs-nsym", type=int, default=16, help="Bytes de paridade Reed-Solomon (0 desativa FEC)")
-    parser.add_argument("--capture-seconds", type=float, default=20.0, help="Janela no modo rx (padrão: 20 s)")
-    parser.add_argument("--distance-m", type=float, help="Distância medida entre as antenas, em metros (modo rx)")
-    parser.add_argument("--rx-image", type=Path, default=Path("pluto_rx_image.png"),
-                        help="Caminho da imagem reconstruída no modo rx")
-    parser.add_argument("--csv", type=Path, help="CSV ao qual será acrescentado o resultado (modo rx)")
+    if role != "rx":
+        parser.add_argument("--uri", default="auto", help="URI do Pluto ('auto', 'ip:192.168.2.1' ou 'usb:...')")
+        parser.add_argument("--image", help="Imagem de entrada. Gera uma imagem de teste se omitida")
+        parser.add_argument("--tx-gain", type=float, default=-20.0, help="Ganho TX em dB (padrão: -20 dB)")
+    if role != "tx":
+        parser.add_argument("--rtl-device", default="0", help="Índice ou número de série do RTL-SDR")
+        parser.add_argument("--rtl-ppm", type=int, default=0, help="Correção do oscilador do RTL-SDR em ppm")
+        parser.add_argument("--rx-gain", type=float, default=30.0,
+                            help="Ganho RX solicitado em dB (padrão: 30 dB, 0 = automático no RTL-SDR)")
+        parser.add_argument("--capture-seconds", type=float, default=20.0, help="Janela no modo rx (padrão: 20 s)")
+        parser.add_argument("--distance-m", type=float, help="Distância medida entre as antenas, em metros (modo rx)")
+        parser.add_argument("--rx-image", type=Path, default=Path("pluto_rx_image.png"),
+                            help="Caminho da imagem reconstruída no modo rx")
+        parser.add_argument("--csv", type=Path, help="CSV ao qual será acrescentado o resultado (modo rx)")
     args = parser.parse_args()
 
     if not math.isfinite(args.freq) or args.freq <= 0:
@@ -295,7 +305,7 @@ def main():
             parser.error("--csv e --rx-image precisam apontar para arquivos diferentes.")
         try:
             receive_trial(args)
-        except (RuntimeError, ValueError) as error:
+        except (OSError, RuntimeError, ValueError) as error:
             parser.exit(1, f"Falha no ensaio de recepção: {error}\n")
         return
 

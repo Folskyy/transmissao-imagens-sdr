@@ -5,6 +5,67 @@ Implementação em **Python puro** de um sistema completo de transmissão e rece
 
 ---
 
+## Ensaio com duas antenas: Pluto no Linux e RTL-SDR no Windows
+
+O PC Linux envia uma imagem pelo `transmissor.py`. O PC Windows recebe pelo `receptor.py`, reconstrói o PNG e registra a perda de pacotes. Ligue uma antena compatível à porta **TX** do Pluto e outra à entrada do **RTL-SDR RTL2838UHIDIR**. Comece a curta distância, com as duas antenas na mesma polarização.
+
+### Obter os scripts nos dois computadores
+
+Em uma instalação nova, use estes comandos no terminal do Linux ou no PowerShell:
+
+```sh
+git clone --branch teste/enlace-dois-plutos --single-branch https://github.com/Folskyy/transmissao-imagens-sdr.git sdr-alcance
+cd sdr-alcance
+```
+
+Se a pasta `sdr-alcance` já existe, entre nela, execute `git switch teste/enlace-dois-plutos` e `git pull --ff-only`. Rode os comandos a seguir na raiz dessa cópia.
+
+### Preparar o receptor no Windows
+
+1. Conecte o RTL-SDR por USB. No [Zadig](https://zadig.akeo.ie/), abra **Options → List All Devices**, identifique o dongle pelo nome Realtek/RTL2838UHIDIR e pela **Interface 0** (pode aparecer como *Bulk-In, Interface 0*). Confira o dispositivo antes de selecionar **WinUSB** e instalar o driver. Feche o SDR# ou outro programa que esteja usando o dongle.
+2. Com Python 3.12 de 64 bits instalado, execute no PowerShell:
+
+```powershell
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements-rx-windows.txt
+.\.venv\Scripts\python.exe -c "from rtlsdr import RtlSdr; print(RtlSdr.get_device_serial_addresses())"
+```
+
+A lista deve conter o número de série do seu dongle. Uma lista vazia indica que você deve revisar a conexão USB e o driver da Interface 0. O extra `pyrtlsdr[lib]` instala o acesso Python à biblioteca nativa. [Instalação do pyrtlsdr](https://pyrtlsdr.readthedocs.io/en/stable/Overview.html)
+
+### Preparar o transmissor no Linux
+
+Conecte a porta USB de dados do Pluto. Em Ubuntu 24.04:
+
+```bash
+sudo apt install python3-venv libiio0 libiio-utils
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+iio_info -S
+```
+
+O transmissor procura o Pluto automaticamente. Para escolher uma conexão específica, acrescente `--uri` seguido da URI mostrada pelo `iio_info`.
+
+### Enviar uma imagem e medir a perda
+
+Use a mesma frequência em hertz e a mesma paridade Reed-Solomon nos dois PCs. Os exemplos usam 920 MHz e 16 bytes de paridade. Ajuste a frequência às condições autorizadas para o seu ensaio.
+
+**1. No PowerShell do receptor**, substitua 10 pela distância em metros e escolha o nome do PNG para esta tentativa.
+
+```powershell
+.\.venv\Scripts\python.exe receptor.py --freq 920000000 --rs-nsym 16 --capture-seconds 30 --rx-gain 30 --distance-m 10 --csv alcance.csv --rx-image recebida-10m-01.png
+```
+
+**2. Quando o Windows mostrar `RX pronto`**, execute no Linux:
+
+```bash
+.venv/bin/python transmissor.py --freq 920000000 --rs-nsym 16 --tx-gain -30 --image "$HOME/Pictures/xbox-icon.jpg"
+```
+
+Para usar a imagem de teste gerada pelo projeto, omita `--image`. O envio padrão leva cerca de 11 s. O receptor processa a imagem ao final da janela. `32/32` indica que todos os pacotes passaram no CRC. O CSV acumula uma linha por tentativa com a distância e a porcentagem perdida. Escolha outro nome de PNG para preservar cada imagem. Para comparar distâncias, mantenha antenas, polarização e ganhos constantes.
+
+Um resultado `0/32` indica que nenhum pacote válido foi reconstruído. Confira o horário do TX dentro da janela e a frequência impressa nos dois PCs. Para um enlace em 920 MHz, o RTL-SDR sintoniza fisicamente 919,900 MHz e o software compensa os 100 kHz. Para ajustar uma correção de frequência medida, use `--rtl-ppm` no receptor. As opções de cada script estão em `--help`.
+
 ## 1. Visão Geral e Arquitetura do Pipeline
 
 Em vez de modular bits diretamente na fase da portadora de RF (como BPSK/QPSK, que exigem *Costas Loop* e são sensíveis a desvios de frequência entre osciladores), o sistema adota uma arquitetura em dois estágios na camada física: **AFSK (Audio Frequency-Shift Keying) sobre NBFM (Narrowband FM)**.
@@ -145,7 +206,7 @@ Comece com uma distância curta e linha de visada, depois aumente a separação 
 
 ---
 
-### 5. Ensaio de alcance com Pluto no TX e RTL-SDR no RX
+### 5. Alternativa com Pluto no TX e RTL-SDR no Linux no RX
 
 Conecte o Pluto ao computador transmissor e o RTL-SDR ao computador receptor. Use antenas compatíveis com a frequência do ensaio. O nome USB `RTL2838UHIDIR` identifica a interface do dongle. A faixa de sintonia depende do tuner encontrado pelo driver, que aparece na saída do `rtl_test`. [Driver RTL-SDR da Osmocom](https://github.com/osmocom/rtl-sdr)
 

@@ -16,6 +16,52 @@ RTL_LO_OFFSET_HZ = 100_000
 MAX_RTL_SAMPLES = (2**32 - 1) // 2
 
 
+def _channel_rotation(block_size):
+    phase_step = -2j * np.pi * RTL_LO_OFFSET_HZ / FS_RF
+    return np.exp(phase_step * np.arange(block_size)).astype(np.complex64)
+
+
+def _recenter(block, rotation, start):
+    cycles = (RTL_LO_OFFSET_HZ * start) % FS_RF
+    block *= rotation[:len(block)] * np.exp(-2j * np.pi * cycles / FS_RF)
+
+
+def _capture_windows(tuned_hz, sample_count, device, gain_db, ppm):
+    """Lê o dongle via librtlsdr/WinUSB e desloca a portadora para banda base."""
+    try:
+        from rtlsdr import RtlSdr
+    except (ImportError, OSError) as error:
+        raise RuntimeError("Instale requirements-rx-windows.txt com o Python do receptor.") from error
+
+    # Transferências USB síncronas precisam de um número inteiro de pacotes de 512 bytes.
+    usb_samples = 131_072
+    rotation = _channel_rotation(usb_samples)
+    iq = np.empty(sample_count, dtype=np.complex64)
+    if device.isdecimal() and str(int(device)) == device:
+        radio = RtlSdr(device_index=int(device))
+    else:
+        radio = RtlSdr(serial_number=device)
+    try:
+        radio.sample_rate = FS_RF
+        if ppm:
+            radio.freq_correction = ppm
+        radio.center_freq = tuned_hz
+        radio.gain = "auto" if gain_db == 0 else gain_db
+        print(f"RTL-SDR em {tuned_hz / 1e6:.3f} MHz, taxa {FS_RF} S/s.", flush=True)
+        for start in range(0, sample_count, usb_samples):
+            samples = radio.read_samples(usb_samples)
+            if len(samples) != usb_samples:
+                raise RuntimeError("Leitura USB incompleta no RTL-SDR.")
+            if start == 0:
+                print(f"RX pronto. Envie uma imagem agora. Janela de {sample_count / FS_RF:.1f} s.", flush=True)
+            block = iq[start : start + usb_samples]
+            block[:] = samples[:len(block)]
+            _recenter(block, rotation, start)
+    finally:
+        radio.close()
+    return iq
+
+
 def capture_rtl_iq(frequency_hz, seconds, block_size, *, device, gain_db, ppm):
     """Captura uma janela a 2,4 MSPS e recentraliza digitalmente a portadora."""
     tuned_hz = frequency_hz - RTL_LO_OFFSET_HZ
@@ -29,6 +75,9 @@ def capture_rtl_iq(frequency_hz, seconds, block_size, *, device, gain_db, ppm):
     if sample_count + 1 > MAX_RTL_SAMPLES:
         raise ValueError("Janela de captura acima do limite do rtl_sdr.")
 
+    if sys.platform == "win32":
+        return _capture_windows(tuned_hz, sample_count, device, gain_db, ppm)
+
     # Pede um par extra para evitar o caso em que uma versão antiga do rtl_sdr
     # zera o contador ao terminar exatamente em um limite de buffer USB.
     command = [
@@ -36,8 +85,7 @@ def capture_rtl_iq(frequency_hz, seconds, block_size, *, device, gain_db, ppm):
         "-g", str(gain_db), "-p", str(ppm), "-n", str(sample_count + 1), "-",
     ]
     iq = np.empty(sample_count, dtype=np.complex64)
-    radians_per_sample = -2 * math.pi * RTL_LO_OFFSET_HZ / FS_RF
-    rotation = np.exp(1j * radians_per_sample * np.arange(block_size)).astype(np.complex64)
+    rotation = _channel_rotation(block_size)
 
     with TemporaryFile() as log:
         try:
@@ -61,8 +109,7 @@ def capture_rtl_iq(frequency_hz, seconds, block_size, *, device, gain_db, ppm):
                     block.real = samples[0::2]
                     block.imag = samples[1::2]
                     block -= 127.5 + 127.5j
-                    cycles = (RTL_LO_OFFSET_HZ * start) % FS_RF
-                    block *= rotation * np.exp(-2j * math.pi * cycles / FS_RF)
+                    _recenter(block, rotation, start)
                 else:
                     complete = len(capture.stdout.read(2)) == 2
                 returncode = capture.wait()

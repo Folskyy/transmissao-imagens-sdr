@@ -20,7 +20,7 @@ class TestRtlCapture(unittest.TestCase):
             stderr.write(diagnostic)
             return process
 
-        with patch("rtl_capture.subprocess.Popen", side_effect=open_capture) as popen:
+        with patch("rtl_capture.sys.platform", "linux"), patch("rtl_capture.subprocess.Popen", side_effect=open_capture) as popen:
             iq = capture_rtl_iq(
                 915_000_000, (sample_count - 0.5) / FS_RF, block_size,
                 device="0", gain_db=30, ppm=5,
@@ -43,6 +43,35 @@ class TestRtlCapture(unittest.TestCase):
         self.assertEqual(command[command.index("-f") + 1], "914900000")
         self.assertEqual(command[command.index("-n") + 1], str(sample_count + 1))
         self.assertEqual(command[command.index("-p") + 1], "5")
+
+    def test_windows_capture_preserves_phase_and_closes_radio(self):
+        fake_module = MagicMock()
+        radio = fake_module.RtlSdr.return_value
+        size = 131_072
+        n = np.arange(2 * size)
+        carrier = np.exp(2j * np.pi * RTL_LO_OFFSET_HZ * n / FS_RF)
+        radio.read_samples.side_effect = (carrier[:size], carrier[size:])
+
+        with patch.dict("sys.modules", {"rtlsdr": fake_module}), patch("rtl_capture.sys.platform", "win32"):
+            result = capture_rtl_iq(920_000_000, (size + 0.5) / FS_RF, 1,
+                                    device="00001", gain_db=30, ppm=2)
+        fake_module.RtlSdr.assert_called_once_with(serial_number="00001")
+        self.assertEqual(radio.center_freq, 919_900_000)
+        self.assertEqual(radio.freq_correction, 2)
+        self.assertEqual(len(result), size + 1)
+        np.testing.assert_allclose(result, 1, atol=1e-6)
+        radio.close.assert_called_once()
+
+    def test_windows_releases_dongle_after_usb_failure(self):
+        fake_module = MagicMock()
+        radio = fake_module.RtlSdr.return_value
+        radio.read_samples.side_effect = OSError("USB")
+        with patch.dict("sys.modules", {"rtlsdr": fake_module}), patch("rtl_capture.sys.platform", "win32"):
+            with self.assertRaises(OSError):
+                capture_rtl_iq(920_000_000, 0.01, 1, device="0", gain_db=0, ppm=0)
+        fake_module.RtlSdr.assert_called_once_with(device_index=0)
+        self.assertEqual(radio.gain, "auto")
+        radio.close.assert_called_once()
 
     def test_incomplete_capture_is_not_reported_as_packet_loss(self):
         with self.assertRaisesRegex(RuntimeError, "Captura RTL-SDR inválida"):
