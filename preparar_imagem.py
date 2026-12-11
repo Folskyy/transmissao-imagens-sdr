@@ -6,16 +6,24 @@ from pathlib import Path
 from PIL import Image
 
 
-def converter(entrada: Path, saida: Path, niveis: int) -> tuple[int, int]:
-    """Quantiza os tons entre preto e branco e retorna a largura e a altura."""
+def niveis_de_cinza(niveis: int) -> list[int]:
+    """Retorna os tons uniformemente espaçados entre preto e branco."""
+    if not 2 <= niveis <= 256:
+        raise ValueError("O número de níveis deve estar entre 2 e 256.")
     maior_indice = niveis - 1
-    tabela = []
-    for intensidade in range(256):
-        indice = (intensidade * maior_indice + 127) // 255
-        tabela.append((indice * 255 + maior_indice // 2) // maior_indice)
+    return [(indice * 255 + maior_indice // 2) // maior_indice for indice in range(niveis)]
 
+
+def quantizar(imagem: Image.Image, niveis: int) -> Image.Image:
+    tons = niveis_de_cinza(niveis)
+    tabela = [tons[(intensidade * (niveis - 1) + 127) // 255] for intensidade in range(256)]
+    return imagem.convert("L").point(tabela)
+
+
+def converter(entrada: Path, saida: Path, niveis: int) -> tuple[int, int]:
+    """Quantiza os tons e retorna a largura e a altura."""
     with Image.open(entrada) as imagem:
-        resultado = imagem.convert("L").point(tabela)
+        resultado = quantizar(imagem, niveis)
         resultado.save(saida, format="PNG")
         return resultado.size
 

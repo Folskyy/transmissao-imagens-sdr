@@ -87,6 +87,39 @@ def decode_image(
     return canvas, missing
 
 
+def pack_gray_indices(indices: np.ndarray, bits_per_pixel: int, payload_size: int) -> bytes:
+    """Empacota índices de tons em cargas de tamanho fixo, sem dividir pixels entre pacotes."""
+    pixels_per_packet = payload_size * 8 // bits_per_pixel
+    padded = np.pad(indices, (0, (-indices.size) % pixels_per_packet))
+    shifts = np.arange(bits_per_pixel - 1, -1, -1, dtype=np.uint8)
+    pixel_bits = (padded[:, None] >> shifts) & 1
+    return np.packbits(pixel_bits.reshape(-1, pixels_per_packet * bits_per_pixel), axis=1).tobytes()
+
+
+def restore_gray_pixels(
+    packets: dict[int, bytes], pixel_count: int, tones: np.ndarray, payload_size: int,
+) -> tuple[np.ndarray, int]:
+    """Remonta os pixels na ordem original e marca dados ausentes com cinza neutro."""
+    bits_per_pixel = (len(tones) - 1).bit_length()
+    pixels_per_packet = payload_size * 8 // bits_per_pixel
+    pixels = np.full(pixel_count, 128, dtype=np.uint8)
+    valid_packets = 0
+
+    shifts = np.arange(bits_per_pixel - 1, -1, -1, dtype=np.uint8)
+    for seq, payload in packets.items():
+        start = seq * pixels_per_packet
+        if not 0 <= start < pixel_count or len(payload) != payload_size:
+            continue
+        count = min(pixels_per_packet, pixel_count - start)
+        bits = np.unpackbits(np.frombuffer(payload, dtype=np.uint8), count=count * bits_per_pixel)
+        indices = np.sum(bits.reshape(count, bits_per_pixel) << shifts, axis=1)
+        if np.any(indices >= len(tones)):
+            continue
+        pixels[start : start + count] = tones[indices]
+        valid_packets += 1
+    return pixels, valid_packets
+
+
 def compute_metrics(ref: np.ndarray, rec: np.ndarray) -> dict[str, float]:
     """Calcula MSE e PSNR entre a imagem quantizada de referência e a recebida."""
     diff = ref.astype(np.float64) - rec.astype(np.float64)

@@ -26,14 +26,14 @@ Em vez de modular bits diretamente na fase da portadora de RF (como BPSK/QPSK, q
 ## 2. Especificações Técnicas e Teóricas por Camada
 
 ### 2.1 Camada de Aplicação / Fonte (`image_codec.py`)
-- **Resolução padrão:** `64 × 64` pixels em escala de cinza (`4.096` pixels).
+- **Imagem sintética padrão e simulação:** `64 × 64` pixels em escala de cinza (`4.096` pixels). No ensaio com Pluto, uma imagem fornecida pelo usuário mantém suas dimensões.
 - **Quantização (Codificação de Fonte):** redução de 8 bits (`256` níveis) para **4 bits** (`16` níveis, via `arr >> 4`), empacotando **2 pixels por byte**.
-  - Volume total bruto: **`2.048` bytes** (`32` bytes por linha) — redução de **6×** em relação a RGB 24 bits.
+  - Volume total bruto: **`2.048` bytes** (`32` bytes por linha) — redução de **6×** em relação a RGB 24 bits. O ensaio com Pluto permite escolher os níveis, quantizados entre 0 e 255.
   - **Degradação suave:** sem compressão entrópica (como JPEG/Huffman), erros residuais não propagam para o restante do arquivo.
 - **Reconstrução e Métricas:** linhas cujos pacotes não passem no CRC são preenchidas com cinza neutro (`128`). O desempenho é avaliado por **MSE**, **MAE** e **PSNR (dB)**.
 
 ### 2.2 Camada de Enlace (`framing.py`)
-- **Segmentação:** `32` pacotes de `64` bytes de *payload* cada (**2 linhas da imagem por pacote**).
+- **Segmentação:** `64` bytes por pacote. A simulação de `64 × 64` usa 32 pacotes de duas linhas. No ensaio com Pluto, os pixels são empacotados na ordem de leitura da imagem e a contagem depende das dimensões e dos níveis.
 - **Estrutura de cada quadro transmitido:**
 
 | Campo | Tamanho | Função |
@@ -41,7 +41,7 @@ Em vez de modular bits diretamente na fase da portadora de RF (como BPSK/QPSK, q
 | Preâmbulo (`0x55 × 4`) | 4 bytes (32 bits) | Sequência alternada `0101...` para estabilização |
 | Palavra de Sincronismo (`0xD391`) | 2 bytes (16 bits) | Alinhamento exato de início de quadro |
 | Cabeçalho (`seq_id`, `total_packets`) | 4 bytes | Identificação (`uint16` big-endian) para remontagem |
-| *Payload* | 64 bytes | Pixels quantizados (2 linhas da imagem) |
+| *Payload* | 64 bytes | Pixels quantizados |
 | `CRC-32` | 4 bytes | Detecção de erros residuais sobre cabeçalho + *payload* |
 | Paridade FEC (`Reed-Solomon`) | 16 bytes | Correção de até **8 bytes errados por pacote** (`nsym=16`) |
 | Intervalo (*gap*) | 16 bits (2 bytes) | Separação entre quadros consecutivos |
@@ -120,7 +120,20 @@ python3 -m venv .venv
 
 ---
 
-### 4. Teste da conversão em escala de cinza com a resolução original
+### 4. Teste com um único Pluto na resolução original
+
+Conecte uma antena à porta TX e outra à porta RX do mesmo ADALM-PLUTO. Use a frequência autorizada para o ensaio. O comando abaixo usa 920 MHz como exemplo.
+
+```bash
+.venv/bin/python run_pluto_image.py --freq 920000000 --tx-gain -30 \
+  --image "$HOME/Pictures/xbox-icon.jpg" --niveis 16 --saida xbox-recebida.png
+```
+
+O Pluto transmite e recebe no mesmo ensaio. O programa usa as dimensões da imagem de entrada para remontar os pixels recebidos e salva o PNG nessas dimensões. Use `--niveis 2` para preto e branco puro ou `--niveis 16` para usar 16 tons. Pixels de pacotes perdidos aparecem em cinza neutro.
+
+A transmissão usa cargas de 64 bytes e até 16 pacotes por rajada. O número de bits por pixel é o menor necessário para representar os tons escolhidos. O terminal informa o tempo estimado no ar antes de configurar o Pluto e, ao fim, mostra a perda de pacotes e o erro em relação à referência quantizada. O processamento entre as rajadas acrescenta tempo ao ensaio. O arquivo `pluto_results.png` compara a referência com a imagem recebida. Os WAVs reúnem o áudio das rajadas.
+
+### 5. Teste da conversão em escala de cinza com a resolução original
 
 Na pasta do projeto, instale o Pillow no ambiente Python e converta a imagem:
 
