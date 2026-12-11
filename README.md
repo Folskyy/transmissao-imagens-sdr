@@ -120,6 +120,22 @@ python3 -m venv .venv
 
 ---
 
+### 4. Teste da conversão em escala de cinza com a resolução original
+
+Na pasta do projeto, instale o Pillow no ambiente Python e converta a imagem:
+
+```bash
+.venv/bin/python -m pip install Pillow
+.venv/bin/python preparar_imagem.py foto.jpg foto-cinza.png --niveis 16
+.venv/bin/python preparar_imagem.py foto.jpg foto-pb.png --niveis 2
+```
+
+No PowerShell, use `.\.venv\Scripts\python.exe` no lugar de `.venv/bin/python`. Se ainda não tiver o ambiente virtual, crie-o com `python -m venv .venv`.
+
+O comando mantém a largura e a altura da entrada, inclusive para dimensões ímpares. A opção `--niveis` aceita de 2 a 256. Use 2 para obter somente preto e branco ou 256 para manter a escala de cinza completa de 8 bits. A saída PNG preserva os níveis escolhidos, distribuídos entre 0 (preto) e 255 (branco). O comando exibe as dimensões do resultado no terminal.
+
+---
+
 ## 5. Resultados Validados
 
 - **Teste físico de RF (`test_pluto_rf.py` em `915 MHz`, ganho TX `-20 dB`, RX `30 dB`):**
