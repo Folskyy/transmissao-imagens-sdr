@@ -149,6 +149,24 @@ O comando mantém a largura e a altura da entrada, inclusive para dimensões ím
 
 ---
 
+### 6. Simulação de erros no limite do Reed–Solomon
+
+Execute com a imagem sintética ou com uma imagem própria. A simulação usa os mesmos empacotamento, Reed–Solomon, CRC-32 e remontagem do ensaio com Pluto. Os erros são aplicados ao fluxo de bits que entra no decodificador de pacotes. A imagem mantém as dimensões originais.
+
+```bash
+.venv/bin/python simular_fec.py
+.venv/bin/python simular_fec.py --image "$HOME/Pictures/xbox-icon.jpg" --niveis 16 --saida resultados-fec-xbox
+```
+
+Com 16 bytes de paridade, o Reed–Solomon garante corrigir até 8 bytes errados por pacote quando as posições dos erros são desconhecidas. A simulação inverte **um único bit em cada byte sorteado** na parte protegida de pacotes alternados. Usa quatro condições, com 0, 7, 8 e 9 erros por pacote afetado. A semente padrão é 42 e os cenários reutilizam as mesmas posições até o limite de cada condição. O preâmbulo, o sincronismo e o intervalo entre pacotes ficam fora do sorteio. [Reed–Solomon](https://pypi.org/project/reedsolo/)
+
+A pasta de saída contém a referência quantizada, o PNG reconstruído de cada condição e `metricas.csv`. O relatório mede a BER antes da correção sobre os bits dos blocos Reed–Solomon, incluindo dados e paridade. As métricas da imagem comparam a reconstrução à referência quantizada.
+
+- **0, 7 e 8 erros** devem produzir reconstrução idêntica à referência, com MSE e MAE iguais a zero e PSNR infinito.
+- **9 erros** ultrapassam a garantia de correção. Pacotes reprovados pelo decodificador ou pelo CRC deixam cinza neutro na imagem. Compare as métricas e as regiões perdidas com as outras condições.
+
+---
+
 ## 5. Resultados Validados
 
 - **Teste físico de RF (`test_pluto_rf.py` em `915 MHz`, ganho TX `-20 dB`, RX `30 dB`):**
